@@ -1,0 +1,41 @@
+.wrap { max-width: 1200px; margin: 20px auto; padding: 0 12px; }
+.panel { margin-bottom: 12px; }
+.md-view { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.review-row { padding: 6px 0; border-bottom: 1px dashed rgba(0,0,0,.06); }
+/* 兼容之前的等宽视图，不再用于最终报告，但保留 */
+.md-view { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+/* Markdown 样式 */
+.md-content {
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.md-content h1, .md-content h2, .md-content h3 {
+  margin: 0.8em 0 0.4em;
+}
+
+.md-content p { margin: 0.6em 0; }
+
+.md-content ul, .md-content ol { padding-left: 1.2em; margin: 0.6em 0; }
+
+.md-content code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: rgba(0,0,0,0.05);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+
+.md-content pre {
+  background: rgba(0,0,0,0.04);
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: 6px;
+}
+
+.md-content blockquote {
+  border-left: 3px solid rgba(0,0,0,0.15);
+  margin: 0.6em 0;
+  padding-left: 10px;
+  color: rgba(0,0,0,0.65);
+}
