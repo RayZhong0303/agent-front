@@ -1,11 +1,11 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Button, Card, Col, Collapse, Divider, Flex, Input, Progress, Row, Space, Statistic, Tag, Typography, message } from 'antd';
-import { PlayCircleOutlined } from '@ant-design/icons';
+import { Button, Card, Input, Space, Tag, Typography, message, List } from 'antd';
+import { SendOutlined } from '@ant-design/icons';
 import './app.css';
+
+import TopAgentProgress from './components/TopAgentProgress';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { SearchChips, SourcesTable, RatingsTable, SentimentBar, Timeline as AgentTimeline, JsonButton, StepConclusion } from './components/agent-tools';
-import { accumulateNarration } from './utils/narration';
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -13,6 +13,7 @@ type EventType =
   | 'plan_start' | 'plan_delta' | 'plan_end'
   | 'agent_start' | 'agent_delta' | 'agent_step' | 'agent_end'
   | 'final_start' | 'final_delta' | 'final_end'
+  | 'chat_start' | 'chat_delta' | 'chat_end'
   | 'error';
 
 interface WsMsg { type: EventType; data: any }
@@ -32,57 +33,108 @@ interface AgentState {
   narrationBuffer?: string;
 }
 
-function normalizeList(input: any): string[] {
-  if (!input) return [];
-  if (Array.isArray(input)) {
-    return input.map((x:any)=>{
-      if (typeof x === 'string') return x;
-      if (x && typeof x === 'object') return x.name || x.title || x.person || x.value || JSON.stringify(x);
-      return String(x);
-    }).filter(Boolean);
-  }
-  if (typeof input === 'string') return input.split(/[、,，\n]/).map(s => s.trim()).filter(Boolean);
-  if (typeof input === 'object') return Object.values(input).flatMap(normalizeList);
-  return [];
-}
+type ChatMsg = { role: 'user'|'assistant', text: string };
 
 export default function App() {
-  const [query, setQuery] = useState('诺兰那部原子弹电影好看吗？');
+  /** ---------------- assistant 占位去重/合并 ---------------- */
+  const streamKindRef = useRef<null | 'final' | 'chat'>(null);
+  const ensureAssistantSlot = (msgs: { role:'user'|'assistant'; text:string }[]) => {
+    const cp = [...msgs];
+    const last = cp[cp.length - 1];
+    if (!last || last.role !== 'assistant') {
+      cp.push({ role: 'assistant', text: '' });
+    }
+    return cp;
+  };
+  const [chat, setChat] = useState<ChatMsg[]>([]);
+  const beginAssistantStream = (kind: 'final'|'chat') => {
+    setChat(prev => ensureAssistantSlot(prev));
+    streamKindRef.current = kind;
+  };
+  const appendAssistantDelta = (chunk: string) => {
+    setChat(prev => {
+      const cp = ensureAssistantSlot(prev);
+      cp[cp.length - 1] = { role: 'assistant', text: cp[cp.length - 1].text + String(chunk || '') };
+      return cp;
+    });
+  };
+  const endAssistantStream = () => {
+    setChat(prev => {
+      const cp = [...prev];
+      const last = cp[cp.length - 1];
+      if (last && last.role === 'assistant' && (!last.text || !last.text.trim())) cp.pop();
+      return cp;
+    });
+    streamKindRef.current = null;
+  };
+
+  /** ---------------- busy 用“活动流集合”统一管理 ---------------- */
+  const [busy, setBusy] = useState(false);
+  const activeStreamsRef = useRef(new Set<'final' | 'chat'>());
+  const beginStream = (kind: 'final' | 'chat') => {
+    if (!activeStreamsRef.current.has(kind)) {
+      activeStreamsRef.current.add(kind);
+      setBusy(true);
+    }
+  };
+  const endStream = (kind?: 'final' | 'chat') => {
+    if (kind) activeStreamsRef.current.delete(kind);
+    else activeStreamsRef.current.clear();
+    setBusy(activeStreamsRef.current.size > 0);
+  };
+
+  /** ---------------- 其它状态 ---------------- */
   const [connected, setConnected] = useState(false);
-
-  const [planText, setPlanText] = useState('');
-  const [plannedAgents, setPlannedAgents] = useState<string[]>([]); // ← 总体进度所需
-
-  const [finalText, setFinalText] = useState('');
+  const [started, setStarted] = useState(false);
+  const [planActive, setPlanActive] = useState(false);        // 父流程是否在跑
+  const [planText, setPlanText] = useState('');               // 只为调试/可视化，页面未用到
+  const [plannedAgents, setPlannedAgents] = useState<string[]>([]);
   const [agents, setAgents] = useState<Record<string, AgentState>>({});
-  const wsRef = useRef<WebSocket | null>(null);
+  const [followup, setFollowup] = useState('');
 
-  const connect = () => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+  const wsRef = useRef<WebSocket | null>(null);
+  const firstPendingRef = useRef<string | null>(null);
+
+  /** ---------------- 建立/复用 WS；第一次发送当做 user_query ---------------- */
+  const ensureWsAndSend = (firstText: string) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'user_turn', text: firstText }));
+      return;
+    }
     const ws = new WebSocket('ws://localhost:8000/ws');
     wsRef.current = ws;
+    firstPendingRef.current = firstText;
 
-    setPlanText(''); setFinalText(''); setAgents({});
+    // 重置页面状态
+    setPlanText('');
+    setAgents({});
     setPlannedAgents([]);
+    setChat([{ role: 'user', text: firstText }]);
     setConnected(false);
+    setStarted(false);
+    setPlanActive(false);
+    endStream();           // 清空 busy
+    endAssistantStream();  // 清掉可能的空占位
 
     ws.onopen = () => {
       setConnected(true);
-      ws.send(JSON.stringify({ user_query: query }));
-      message.success('WebSocket 已连接，开始流式分析…');
+      const first = firstPendingRef.current || '';
+      ws.send(JSON.stringify({ user_query: first }));
+      message.success('已连接，开始流式分析…');
     };
 
     ws.onmessage = (ev) => {
       const msg: WsMsg = JSON.parse(ev.data);
       switch (msg.type) {
+        /** ---------- 父流程：规划 ---------- */
         case 'plan_start':
+          setStarted(true);
+          setPlanActive(true);
           setPlanText('[规划] ');
           break;
-
         case 'plan_delta': {
           const delta = String(msg.data ?? '');
           setPlanText(prev => prev + delta);
-          // 尝试解析出 agents 列表，记录 plannedAgents 以便计算总进度
           try {
             const obj = JSON.parse(delta);
             const arr = Array.isArray(obj?.agents) ? obj.agents.filter((x: any)=> typeof x === 'string') : [];
@@ -90,12 +142,14 @@ export default function App() {
           } catch {}
           break;
         }
-
         case 'plan_end':
           setPlanText(prev => prev + '\n[规划完成]\n');
+          setPlanActive(false);
           break;
 
+        /** ---------- 子 Agent 进度 ---------- */
         case 'agent_start': {
+          setStarted(true);
           const { agent, args } = msg.data || {};
           if (!agent) break;
           setAgents(prev => ({
@@ -106,20 +160,22 @@ export default function App() {
               percent: 0,
               timeline: [{ text: `开始：${JSON.stringify(args || {})}`, ts: Date.now() }],
               startedAt: Date.now(),
-              narrationBuffer: '',
+              narrationBuffer: ''
             }
           }));
           break;
         }
-
         case 'agent_delta': {
           const d = msg.data;
-          if (!d || typeof d !== 'object' || !d.agent) break; // 防御
+          if (!d || typeof d !== 'object' || !d.agent) break;
           const { agent, text, stage, percent } = d;
           setAgents(prev => {
             const a = prev[agent] || { name: agent, timeline: [] as any[] };
-            const { sentences, buffer } = accumulateNarration(a.narrationBuffer || '', String(text || ''));
-            const newLines = sentences.map(s => ({ text: s.trim(), ts: Date.now() })).filter(s => s.text);
+            // 你项目里有 accumulateNarration 工具，这里沿用
+            const { sentences, buffer } = (window as any).accumulateNarration
+              ? (window as any).accumulateNarration(a.narrationBuffer || '', String(text || ''))
+              : { sentences: [String(text || '')], buffer: '' };
+            const newLines = sentences.map((s: string) => ({ text: s.trim(), ts: Date.now() })).filter((s: any) => s.text);
             return {
               ...prev,
               [agent]: {
@@ -129,11 +185,10 @@ export default function App() {
                 narrationBuffer: buffer,
                 timeline: [...newLines.reverse(), ...(a.timeline || [])].slice(0, 200),
               }
-            }
+            };
           });
           break;
         }
-
         case 'agent_step': {
           const { agent, search_queries, sources, conclusion } = msg.data || {};
           if (!agent) break;
@@ -147,11 +202,10 @@ export default function App() {
                 sources: Array.isArray(sources) ? sources : a.sources,
                 step_conclusion: typeof conclusion === 'string' ? conclusion : a.step_conclusion,
               }
-            }
+            };
           });
           break;
         }
-
         case 'agent_end': {
           const { agent, ok, payload } = msg.data || {};
           if (!agent) break;
@@ -168,49 +222,81 @@ export default function App() {
                 endedAt: Date.now(),
                 timeline: [{ text: ok ? '完成' : '失败', ts: Date.now() }, ...(a.timeline || [])],
               }
-            }
+            };
           });
           break;
         }
 
+        /** ---------- 最终报告流（写到对话框） ---------- */
         case 'final_start':
-          setFinalText('[报告]\n');
+          beginAssistantStream('final');
+          beginStream('final');
           break;
-
         case 'final_delta':
-          setFinalText(prev => prev + (msg.data || ''));
+          appendAssistantDelta(String(msg.data ?? ''));
           break;
-
         case 'final_end':
-          setFinalText(prev => prev + '\n[结束]\n');
-          wsRef.current?.close();
+          endAssistantStream();
+          endStream('final');
           break;
 
+        /** ---------- 持续对话流（追问） ---------- */
+        case 'chat_start':
+          beginAssistantStream('chat');
+          beginStream('chat');
+          break;
+        case 'chat_delta':
+          appendAssistantDelta(String(msg.data ?? ''));
+          break;
+        case 'chat_end':
+          endAssistantStream();
+          endStream('chat');
+          break;
+
+        /** ---------- 错误兜底 ---------- */
         case 'error':
+          endAssistantStream();
+          endStream();
           message.error(String(msg.data || '后端错误'));
           break;
       }
     };
 
-    ws.onclose = () => setConnected(false);
-    ws.onerror = () => message.error('WebSocket 连接出错');
+    ws.onclose = () => { setConnected(false); endAssistantStream(); endStream(); };
+    ws.onerror = () => { message.error('WebSocket 连接出错'); endAssistantStream(); endStream(); };
   };
 
-  // ---- 总体进度计算 ----
-  const overall = useMemo(() => {
-    // 期望执行的 agent 集合 = 规划 + 实际出现（有些模型会少报，取并集更稳）
-    const expected = new Set<string>([...plannedAgents, ...Object.keys(agents)]);
-    // 默认把 resolver/rating/team/review 都纳入（以防模型没报全）
-    ['resolver', 'rating', 'team', 'review'].forEach(a => expected.add(a));
+  /** ---------------- 发送追问：禁发但可输入 ---------------- */
+  const sendFollowup = () => {
+    const text = followup.trim();
+    if (!text) return;
 
+    if (sendDisabled) {
+      message.info('系统正在运行，稍后再发送问题～');
+      return;
+    }
+
+    setFollowup('');
+
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      ensureWsAndSend(text);
+      // 首轮 busy 由 final_start 触发，不手动 beginStream
+    } else {
+      wsRef.current.send(JSON.stringify({ type: 'user_turn', text }));
+      setChat(prev => [...prev, { role: 'user', text }]);
+      beginStream('chat'); // 追问发出立即置忙，防止网络慢时提前解锁
+    }
+  };
+
+  /** ---------------- 总体进度（供顶部悬浮条用） ---------------- */
+  const overall = useMemo(() => {
+    const expected = new Set<string>([...plannedAgents, ...Object.keys(agents)]);
+    ['resolver','rating','team','review'].forEach(a => expected.add(a));
     const names = Array.from(expected);
     if (!names.length) return { percent: 0, completed: 0, total: 0, running: [] as string[] };
-
-    let sum = 0;
-    let completed = 0;
-    const running: string[] = [];
+    let sum = 0, completed = 0; const running: string[] = [];
     for (const n of names) {
-      const p = agents[n]?.percent ?? 0; // 未启动按 0%
+      const p = agents[n]?.percent ?? 0;
       sum += (typeof p === 'number' ? p : 0);
       if ((agents[n]?.stage === 'completed') || p >= 100) completed += 1;
       else if (p > 0) running.push(n);
@@ -219,136 +305,70 @@ export default function App() {
     return { percent, completed, total: names.length, running };
   }, [plannedAgents, agents]);
 
-  const agentPanels = useMemo(() => {
-    const keys = Object.keys(agents);
-    if (!keys.length) return <Text type="secondary">等待子Agent启动…</Text>;
-    return (
-      <Collapse accordion>
-        {keys.map(k => {
-          const a = agents[k];
-          const elapsed = a.startedAt ? ((a.endedAt || Date.now()) - a.startedAt) / 1000 : 0;
-          return (
-            <Collapse.Panel
-              header={
-                <Flex justify="space-between" align="center" style={{ width: '100%' }}>
-                  <Space>
-                    <Tag color={a.stage==='completed'?'green': a.stage==='error'?'red':'blue'}>{a.stage || 'running'}</Tag>
-                    <Text strong>{a.name}</Text>
-                  </Space>
-                  <Space>
-                    <Progress percent={a.percent ?? 0} size="small" style={{ width: 160 }} status={a.stage==='error'?'exception': a.stage==='completed'?'success':'active'} />
-                    <Text type="secondary">{elapsed.toFixed(1)}s</Text>
-                  </Space>
-                </Flex>
-              }
-              key={k}
-            >
-              <Card size="small" title="执行细节">
-                <Space direction="vertical" style={{ width: '100%' }}>
-                  <div>
-                    <Text strong>搜索关键词：</Text>
-                    <SearchChips queries={a.search_queries || []} />
-                  </div>
-                  {!!a.sources?.length && (
-                    <>
-                      <Divider style={{ margin: '8px 0' }} />
-                      <Text strong>参考站点：</Text>
-                      <SourcesTable sources={a.sources as any} />
-                    </>
-                  )}
-                  <StepConclusion text={a.step_conclusion} />
-                </Space>
-              </Card>
-
-              <Card size="small" title="过程时间线" style={{ marginTop: 8 }}>
-                <AgentTimeline items={(a.timeline || []).map(x => x.text)} />
-              </Card>
-
-              {a.payload && a.name === 'run_rating' && (
-                <Card size="small" title="评分汇总" style={{ marginTop: 8 }}>
-                  <RatingsTable sites={a.payload?.sites || []} />
-                  <div style={{ marginTop: 8 }}><JsonButton data={a.payload} /></div>
-                </Card>
-              )}
-
-              {a.payload && a.name === 'run_review' && (
-                <Card size="small" title="舆情与评论" style={{ marginTop: 8 }}>
-                  <SentimentBar
-                    pos={(a.payload?.sources_detail?.[0]?.pos_ratio ?? 0)}
-                    neg={(a.payload?.sources_detail?.[0]?.neg_ratio ?? 0)}
-                    title="情绪占比(示意)"
-                  />
-                  <div style={{ marginTop: 8 }}><JsonButton data={a.payload} /></div>
-                </Card>
-              )}
-
-              {a.payload && a.name === 'run_team' && (
-                <Card size="small" title="阵容原始数据" style={{ marginTop: 8 }}>
-                  <Paragraph>
-                    <Text strong>导演：</Text>{normalizeList(a.payload?.team?.director).join('、') || '—'}
-                  </Paragraph>
-                  <Paragraph>
-                    <Text strong>主演：</Text>{normalizeList(a.payload?.team?.cast).join('、') || '—'}
-                  </Paragraph>
-                  <div style={{ marginTop: 8 }}><JsonButton data={a.payload} /></div>
-                </Card>
-              )}
-            </Collapse.Panel>
-          )
-        })}
-      </Collapse>
-    );
+  /** ---------------- 只禁发不禁输：统一判断 ---------------- */
+  const agentRunning = useMemo(() => {
+    return Object.values(agents).some(a => a?.stage && a.stage !== 'completed' && a.stage !== 'error');
   }, [agents]);
+  const sendDisabled = busy || planActive || agentRunning;
 
   return (
     <div className="wrap">
+      {/* 顶部悬浮总进度条 + 顶部抽屉 */}
+      <TopAgentProgress started={started} overall={overall} agents={agents} />
+
       <Card className="panel">
         <Title level={3}>影视好看度评估（全量 WS 流式 | Gemini 多Agent）</Title>
-        <Paragraph type="secondary">每个子Agent会实时输出：过程日志、搜索关键词、参考站点与本步结论；最终报告流式生成。</Paragraph>
-        <Space.Compact style={{ width: '100%', marginBottom: 12 }}>
-          <Input.TextArea value={query} onChange={(e)=>setQuery(e.target.value)} autoSize={{minRows:2,maxRows:4}} placeholder="例如：诺兰那部讲原子弹的电影好不好看？" />
-        </Space.Compact>
-        <Button type="primary" icon={<PlayCircleOutlined />} onClick={connect} disabled={connected}>开始评估</Button>
+        <Paragraph type="secondary">直接在下方对话框提问即可开始；最终报告与追问都在同一对话流中呈现。</Paragraph>
       </Card>
 
-      {/* 总体进度条 */}
-      <Card size="small" style={{ marginBottom: 12 }}>
-        <Flex align="center" justify="space-between">
-          <Space>
-            <Text strong>总体进度</Text>
-            <Tag color={overall.percent>=100?'green':'blue'}>
-              {overall.completed}/{overall.total} 完成
-            </Tag>
-            {overall.running.length>0 && (
-              <Text type="secondary">运行中：{overall.running.join('、')}</Text>
-            )}
-          </Space>
-          <div style={{ width: 360 }}>
-            <Progress percent={overall.percent} status={overall.percent>=100?'success':'active'} />
-          </div>
-        </Flex>
-      </Card>
+      {/* 对话区（最终报告流 + 追问流） */}
+      <Card size="small" title="对话（最终报告与追问均在此显示）" style={{ marginTop: 12 }}>
+        <List
+          size="small"
+          dataSource={chat}
+          renderItem={(m, i) => (
+            <List.Item style={{ padding: 6 }}>
+              <div style={{ width: '100%' }}>
+                <Tag color={m.role==='user' ? 'gold' : 'geekblue'}>{m.role}</Tag>
+                <div className="md-content" style={{ marginTop: 4 }}>
+                  {m.role === 'assistant'
+                    ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.text}</ReactMarkdown>
+                    : <Text>{m.text}</Text>}
+                </div>
+              </div>
+            </List.Item>
+          )}
+        />
 
-      <Row gutter={12}>
-        <Col span={12}>
-          <Card size="small" title="任务规划（流式）">
-            <pre className="md-view">{planText || '等待中…'}</pre>
-          </Card>
-        </Col>
-        <Col span={12}>
-          <Card size="small" title="最终报告（流式）">
-  <div className="md-content">
-    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-      {finalText || '等待中…'}
-    </ReactMarkdown>
-  </div>
-</Card>
-
-        </Col>
-      </Row>
-
-      <Card size="small" title="子Agent 全流程" style={{ marginTop: 12 }}>
-        {agentPanels}
+        {/* 悬浮输入栏（固定在底部） */}
+        <div className="floating-composer">
+          <Space.Compact style={{ width: '100%' }}>
+            <Input.TextArea
+              value={followup}
+              onChange={(e)=>setFollowup(e.target.value)}
+              autoSize={{ minRows: 1, maxRows: 4 }}
+              placeholder={sendDisabled ? '系统正在运行，先写写你的想法也行～' : '请输入你的问题（Shift+Enter 换行）'}
+              // 允许输入，不禁用
+              onPressEnter={(e)=>{ 
+                if(!e.shiftKey){
+                  e.preventDefault(); 
+                  if (!sendDisabled) sendFollowup();
+                }
+              }}
+            />
+            <Button
+              type="primary"
+              onClick={sendFollowup}
+              loading={busy}            // loading 只跟口述阶段关联
+              disabled={sendDisabled}   // 禁止发送（父/子/口述任一在跑）
+              icon={<SendOutlined />}
+            >
+              {busy ? '生成中…' : '发送'}
+            </Button>
+          </Space.Compact>
+        </div>
+        {/* 为避免被悬浮输入栏遮挡，底部加留白 */}
+        <div className="page-bottom-pad" />
       </Card>
     </div>
   );
